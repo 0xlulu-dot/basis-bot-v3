@@ -22,10 +22,12 @@ export BASIS_EXIT_BASIS=0.015
 export BASIS_MAX_ENTRY_FLOOR=0.10
 export BASIS_EVENT_BASIS=0.08
 export BASIS_PROFILE_BARS=144
-# 防插针基差扩大止损：默认正资费期间不因向上逼空插针割肉（PROTECT_POS_WIDEN=1），负资费扩大需持续 180 秒确认；STOP_MULT 设 0 可彻底关闭基差扩大止损
+# 防插针基差扩大止损：默认正资费期间不因向上逼空插针割肉（PROTECT_POS_WIDEN=1），负资费扩大需有深度地连续超标累计 180 秒才确认；STOP_MULT 设 0 可彻底关闭基差扩大止损
 export BASIS_STOP_MULT=3.0
 export BASIS_PROTECT_POS_WIDEN=1
 export BASIS_WIDEN_CONFIRM_MS=180000
+# 单笔亏损上限：预计平仓净亏损达到入场名义额的该比例并通过同一确认窗口后退出，不看资金费方向（30 USDT 仓位约 3.6 USDT）；设 0 关闭
+export BASIS_MAX_LOSS_RATIO=0.12
 export BASIS_MIN_NOTIONAL=10
 export BASIS_MAX_NOTIONAL=30
 export BASIS_DAILY_LOSS_LIMIT=5
