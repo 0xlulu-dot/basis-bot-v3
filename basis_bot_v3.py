@@ -61,6 +61,12 @@ SCAN_INTERVAL, POSITION_INTERVAL = 60, 10
 BLACKLIST = {"MOVRUSDT"}
 MAX_CLOSE_TRIES = 3
 MS_DAY = 86_400_000
+# 防插针确认：相邻两次有深度的超标观测间隔不超过 MAX_GAP 才计入时长；超过 EXPIRE 没有任何观测则作废重计。
+WIDEN_MAX_GAP_MS, WIDEN_EXPIRE_MS = 30_000, 900_000
+WIDEN_KEYS = ("widen_since", "widen_ms", "widen_seen", "widen_liquid")
+RATE_HINT_MS = 600_000  # 资金费行情中断时，沿用最近一次费率方向的最长时限
+MAX_LOSS_RATIO = D("0.12")  # 单笔预计平仓亏损上限，占入场名义额的比例
+MANUAL_FREEZE_MS = MS_DAY  # 未核准损益的人工处置，自解锁时刻起冻结新开仓的时长
 CN = timezone(timedelta(hours=8))
 LOG = logging.getLogger("basis")
 HOSTS = {"paper": "https://api.bybit.com", "testnet": "https://api-testnet.bybit.com",
@@ -743,6 +749,7 @@ class Options:
     stop_mult: Decimal = D(STOP_MULT)
     protect_pos_widen: bool = True
     widen_confirm_ms: int = 180_000
+    max_loss_ratio: Decimal = MAX_LOSS_RATIO
     min_notional: Decimal = MIN_NOTIONAL
     max_notional: Decimal = MAX_NOTIONAL
     daily_loss_limit: Decimal = DAILY_LOSS_LIMIT
@@ -768,6 +775,9 @@ class Options:
         stop_m = option_dec("BASIS_STOP_MULT", STOP_MULT, "0", "20")
         if ZERO < stop_m <= D(1):
             raise StopBot("BASIS_STOP_MULT 须为 0（关闭基差止损）或大于 1 的倍数")
+        max_loss = option_dec("BASIS_MAX_LOSS_RATIO", MAX_LOSS_RATIO, "0", "1")
+        if ZERO < max_loss < D("0.02"):
+            raise StopBot("BASIS_MAX_LOSS_RATIO 须为 0（关闭单笔亏损上限）或不小于 0.02，避免被手续费和点差反复触发")
         return cls(
             ws=bool(option_int("BASIS_WS", 1, 0, 1)),
             watch=option_int("BASIS_WS_LIMIT", 40, 1, 300),
@@ -788,6 +798,7 @@ class Options:
             stop_mult=stop_m,
             protect_pos_widen=bool(option_int("BASIS_PROTECT_POS_WIDEN", 1, 0, 1)),
             widen_confirm_ms=option_int("BASIS_WIDEN_CONFIRM_MS", 180_000, 0, 3_600_000),
+            max_loss_ratio=max_loss,
             min_notional=min_n,
             max_notional=max_n,
             daily_loss_limit=option_dec("BASIS_DAILY_LOSS_LIMIT", DAILY_LOSS_LIMIT, "0.5", "100000"),
@@ -1829,34 +1840,66 @@ def margin_risk(wallet, row, ref_px, options=None):
     return None
 
 
+def widen_state(p):
+    return tuple(p.get(k) for k in WIDEN_KEYS)
+
+
+def widen_clear(p):
+    for k in WIDEN_KEYS:
+        p.pop(k, None)
+
+
+def widen_confirmed(p, now, liquid, confirm_ms):
+    """累计“有真实深度且仍超标”的持续时长，满确认窗口返回 True。
+
+    只有相邻两次有深度的观测、且间隔不超过 WIDEN_MAX_GAP_MS 时才计入时长；
+    深度不足或观测中断期间暂停计时而不清零，超过 WIDEN_EXPIRE_MS 没有任何观测则作废重计。
+    """
+    now = int(now)
+    seen = p.get("widen_seen")
+    gap = now - int(seen) if seen is not None else None
+    if p.get("widen_since") is not None and (gap is None or not 0 <= gap <= WIDEN_EXPIRE_MS):
+        widen_clear(p)
+    if p.get("widen_since") is None:
+        if not liquid:
+            return False
+        p["widen_since"], p["widen_ms"] = now, 0
+    elif liquid and p.get("widen_liquid") and gap <= WIDEN_MAX_GAP_MS:
+        p["widen_ms"] = int(p.get("widen_ms", 0)) + gap
+    p["widen_seen"], p["widen_liquid"] = now, bool(liquid)
+    return bool(liquid) and int(p["widen_ms"]) >= confirm_ms
+
+
 def exit_reason(p, basis, net, rate, minutes, now, liquid=True, *,
-                spot_px=None, next_due=None, options=None):
+                spot_px=None, next_due=None, options=None,
+                rate_hint=None, close_net=None):
     inv = inventory(p)
     exit_b = options.exit_basis if options else EXIT_BASIS
     stop_m = options.stop_mult if options else D(STOP_MULT)
     protect_pos = options.protect_pos_widen if options is not None else True
     confirm_ms = options.widen_confirm_ms if options is not None else 0
+    max_loss = options.max_loss_ratio if options is not None else ZERO
     if p["symbol"] in BLACKLIST:
         return "blacklist"
-    # 防插针基差止损（widened）：
-    # 1) 期现 1:1 对冲且资金费 >= 0（空头收正资费、且统一账户无强平风险）时，向上逼空插针不盲目市价割肉；
-    # 2) 即便在负资费或关闭正资费护盾时，也须盘口具备真实深度（liquid=True）并连续超标满确认窗口（默认 180s），过滤瞬时假针；
-    # 3) 仅当资金费行情完全缺失（rate is None）无法确认资费方向时保留即时回退兜底。
-    widen_blocked_by_pos_rate = bool(protect_pos and rate is not None and rate >= ZERO)
-    if stop_m > ZERO and basis >= stop_m * inv.basis and not widen_blocked_by_pos_rate:
-        if rate is None:
-            p.pop("widen_since", None)
-            return "widened"
-        if liquid:
-            since = p.get("widen_since")
-            if since is None:
-                p["widen_since"] = int(now)
-                since = int(now)
-            if now - int(since) >= confirm_ms:
-                p.pop("widen_since", None)
-                return "widened"
+    # 防插针止损，两个触发条件共用同一套“真实深度 + 持续确认窗口”过滤：
+    # 1) 基差止损（widened）：资金费 >= 0 时由正资费护盾屏蔽；费率行情中断时沿用最近一次费率方向（rate_hint），
+    #    方向完全未知则不屏蔽，但同样必须通过深度和确认窗口，不在行情超时的瞬间市价割肉；
+    # 2) 单笔亏损上限（loss-cap）：按盘口逐档估算的平仓净亏损达到入场名义额的 max_loss_ratio，不看资金费方向。
+    shield_rate = rate if rate is not None else rate_hint
+    shielded = bool(protect_pos and shield_rate is not None and shield_rate >= ZERO)
+    over_basis = stop_m > ZERO and basis >= stop_m * inv.basis and not shielded
+    loss_cap = max_loss * inv.short * inv.spot_px
+    over_loss = loss_cap > ZERO and close_net is not None and close_net <= -loss_cap
+    loss_unknown = loss_cap > ZERO and close_net is None and not liquid
+    if over_basis or over_loss:
+        if widen_confirmed(p, now, liquid, confirm_ms):
+            widen_clear(p)
+            return "widened" if over_basis else "loss-cap"
+    elif loss_unknown and p.get("widen_since") is not None:
+        # 深度不足时无法估算亏损，既不能确认也不能排除，暂停计时等待深度恢复。
+        widen_confirmed(p, now, False, confirm_ms)
     else:
-        p.pop("widen_since", None)
+        widen_clear(p)
     time_to_due = (int(next_due) - now) if next_due is not None else None
     if rate is not None and rate < 0:
         if liquid and time_to_due is not None and 0 < time_to_due <= FUNDING_WINDOW_MS:
@@ -2585,7 +2628,8 @@ class Bot:
         else:
             accounting = "manual-unreconciled"
             net_str = None
-            LOG.warning("%s 未能在成交明细中完整还原人工平仓流水，不将单边残缺账面计入当日盈亏，且当日冻结自动新开仓", sym)
+            LOG.warning("%s 未能在成交明细中完整还原人工平仓流水，不将单边残缺账面计入当日盈亏，自解锁起 %s 小时内冻结自动新开仓",
+                        sym, MANUAL_FREEZE_MS // 3_600_000)
 
         if actual_coin > ZERO:
             self.state["dust"][sym] = fmt(actual_coin)
@@ -2594,7 +2638,7 @@ class Bot:
         reason = f"manual-resolved:{p.get('pause', p.get('reason', ''))}".rstrip(":")
         metrics = exposure_metrics(merged_p, closed)
         self.state["last_closed"] = {
-            "symbol": sym, "ts": closed, "net": net_str,
+            "symbol": sym, "ts": closed, "resolved_ts": ms(), "net": net_str,
             "funding": fmt(funding), "fees": fmt(acct_inv.fees),
             "reason": reason, "accounting": accounting, "fills": all_fills,
             "entry_floor": p.get("entry_floor", fmt(self.options.min_basis)),
@@ -2603,7 +2647,7 @@ class Bot:
         self.state["position"] = None
         self.save()
         LOG.info("已核实账户无挂单、无合约残仓且无可卖现货，归档解锁 %s 原因=%s 记账=%s 净额=%s 现货基准=%s",
-                 sym, reason, accounting, net_str or "外部处置未核准（当日冻结新开仓）", fmt(actual_coin))
+                 sym, reason, accounting, net_str or "外部处置未核准（自解锁起冻结新开仓）", fmt(actual_coin))
         return 0
 
     def rank(self, cap, fast=False):
@@ -2676,11 +2720,17 @@ class Bot:
             return
         today = trading_day(ms())
         last = self.state.get("last_closed")
-        if (isinstance(last, dict) and last.get("accounting") == "manual-unreconciled"
-                and trading_day(int(last.get("ts", 0))) == today):
-            self.notify("unrec-" + today, "当日存在未核准损益的人工处置记录，已冻结当日自动新开仓。", 86400)
-            LOG.warning("当日存在未核准损益的人工处置记录，拒绝把未知损益当作零，跳过新开仓")
-            return
+        if isinstance(last, dict) and last.get("accounting") == "manual-unreconciled":
+            # 冻结从解锁时刻起算而不是最后一笔成交的日期：仓位可能昨天进入 MANUAL、今天才解锁，也不因跨过零点而提前解除。
+            frozen_from = int(last.get("resolved_ts") or last.get("ts") or 0)
+            left_ms = frozen_from + MANUAL_FREEZE_MS - ms()
+            if left_ms > 0:
+                self.notify("unrec-" + str(frozen_from),
+                            f"存在未核准损益的人工处置记录，自解锁起 {MANUAL_FREEZE_MS // 3_600_000} 小时内冻结自动新开仓。",
+                            86400)
+                LOG.warning("存在未核准损益的人工处置记录，拒绝把未知损益当作零，约 %s 分钟后恢复新开仓",
+                            left_ms // 60_000 + 1)
+                return
         if self.daily() <= -self.options.daily_loss_limit:
             self.notify("day-" + today, "当日已达净亏损限额，暂停新开仓。", 86400)
             LOG.warning("当日净亏损已达限额，跳过新开仓")
@@ -3062,6 +3112,7 @@ class Bot:
                 p["rules"]["interval"] = fmt(positive(spec["fundingInterval"]))
             rate, due, minutes = funding_info(t, p["rules"])
             now = ms()
+            p["last_rate"], p["last_rate_ts"] = fmt(rate), now
             if due > now and due != p["next_due"]:
                 if p["next_due"] <= now:
                     p["due_history"].append(p["next_due"])
@@ -3070,6 +3121,10 @@ class Bot:
         except (Wait, KeyError, ValueError, TypeError) as exc:
             rate = minutes = None
             LOG.warning("资金费行情不可用，仍检查价差和止损 %s", exc)
+        rate_hint = None
+        if rate is None and p.get("last_rate") is not None:
+            if 0 <= ms() - int(p.get("last_rate_ts") or 0) <= RATE_HINT_MS:
+                rate_hint = num(p["last_rate"])
         try:
             funding = funding_total(self.api, p)
         except (Wait, KeyError, ValueError, TypeError) as exc:
@@ -3105,23 +3160,24 @@ class Bot:
             # 流动性不足时禁止用一档价止盈。扩大止损和资金费时限仍生效。
             LOG.warning("%s", exc)
             basis = l["a"][0][0] / s["b"][0][0] - 1
-            net, liquid = None, False
+            net, liquid, estimate = None, False, None
         LOG.info("%s 成交基差=%.4f%% 退出基差=%.4f%% 预计净盈亏=%s 已结资金费=%s",
                  sym, inventory(p).basis * 100, basis * 100,
                  fmt(net) if net is not None else "待确认",
                  fmt(funding) if funding is not None else "待确认")
-        prev_widen = p.get("widen_since")
+        prev_widen = widen_state(p)
         reason = exit_reason(p, basis, net, rate, minutes, ms(), liquid,
                              spot_px=s["b"][0][0], next_due=p.get("next_due"),
-                             options=self.options)
+                             options=self.options, rate_hint=rate_hint, close_net=estimate)
         if reason:
-            p.pop("widen_since", None)
+            widen_clear(p)
             phase_exit(p, reason, plan_exit_basis=basis)
             self.save()
-        elif p.get("widen_since") != prev_widen:
-            if p.get("widen_since") is not None:
-                LOG.warning("%s 基差扩大至 %.2f%%，进入 %ss 防插针确认观察窗口",
-                            sym, basis * 100, self.options.widen_confirm_ms // 1000)
+        elif widen_state(p) != prev_widen:
+            if p.get("widen_since") is not None and p.get("widen_since") != prev_widen[0]:
+                LOG.warning("%s 基差扩大至 %.2f%%（预计平仓净盈亏 %s），进入 %ss 防插针确认观察窗口",
+                            sym, basis * 100, fmt(estimate) if estimate is not None else "待确认",
+                            self.options.widen_confirm_ms // 1000)
             self.save()
 
     def pause(self, p, note):
@@ -3144,8 +3200,9 @@ class Bot:
             try:
                 ask1 = positive(ticker(self.api, "linear", p["symbol"])["ask1Price"])
                 m_reason = margin_risk(acct[0], acct[1], ask1, self.options)
-            except Wait:
-                pass
+            except (Wait, KeyError, TypeError, ValueError) as exc:
+                # 卖一价缺失只是少一个参考价，不能中断整轮：账户快照里的标记价已在上一步检查过，后续平仓步骤照常执行。
+                LOG.warning("%s 合约卖一价不可用，本轮仅按账户快照评估强平风险 %s", p["symbol"], exc)
         if not m_reason:
             return
         sym = p["symbol"]

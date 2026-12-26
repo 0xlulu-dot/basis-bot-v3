@@ -414,8 +414,10 @@ class BasisCase(unittest.TestCase):
             self.bot.tick()
         self.assertEqual(self.p["phase"], "SETTLE")
         self.assertEqual(len(self.ex.posted), 4)
-        self.assertTrue(self.ex.posted[2]["reduceOnly"])
-        self.assertEqual(self.ex.posted[3]["marketUnit"], "baseCoin")
+        # 两腿并发提交，到达顺序不固定：按品类而不是下标取平仓委托。
+        closes = {x["category"]: x for x in self.ex.posted[2:]}
+        self.assertTrue(closes["linear"]["reduceOnly"])
+        self.assertEqual(closes["spot"]["marketUnit"], "baseCoin")
         self.restart()
         self.finish()
         fees = D(".001") * 60 + D(".0005") * (D("31.2") + D("30.3"))
@@ -730,9 +732,15 @@ class BasisCase(unittest.TestCase):
         self.assertEqual(b.size_plan(s, l, D(30), r, D(0), D(".001")), (D(15), D(".04")))
 
     def test_widen_stop_if_funding_quote_missing(self):
+        """资金费方向完全未知时不启用正资费护盾，但仍须通过深度和确认窗口，不在行情缺失的瞬间割肉。"""
         self.open()
+        self.p.pop("last_rate")  # 模拟重启后从未取到过资金费率：没有可沿用的方向
         self.ex.rate = ""
         self.ex.perp_ask = "1.08"
+        for _ in range(18):
+            self.bot.tick()
+            self.assertEqual(self.p["phase"], "OPEN")
+            self.ex.now += 10_000
         with self.assertRaises(b.Wait):
             self.bot.tick()
         self.assertEqual(self.p["reason"], "widened")
