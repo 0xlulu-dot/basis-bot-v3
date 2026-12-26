@@ -1,0 +1,2 @@
+# Python 3.10+. Required only for public WebSocket market data.
+websockets==16.0

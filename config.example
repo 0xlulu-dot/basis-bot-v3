@@ -1,0 +1,52 @@
+# 模板只定义环境变量。Python 不会自动加载此文件。不要把凭据写进公开目录。
+# Bash 用户可以在本机复制、检查后使用 source 加载。复制后请限制文件读取权限。
+export DRY_RUN=1
+export BASIS_WS=1
+export BASIS_PRIVATE_WS=1
+export BASIS_WS_HOLD_MS=30000
+export BASIS_WS_LIMIT=40
+export BASIS_SHORTLIST=8
+export BASIS_MIN_SCORE=50
+export BASIS_BLOCKLIST=''
+
+# 智能并发平仓、部分对冲保留（TRIM -> OPEN）、被动限价止盈窗口及临近正资费等待开关（默认 0 收敛即锁利）
+export BASIS_CONCURRENT_EXIT=1
+export BASIS_SALVAGE_PARTIAL=1
+export BASIS_MAKER_EXIT_MS=0
+export BASIS_HARVEST_FUNDING=0
+
+# 策略与风控阈值（支持不改源码按需调整）
+export BASIS_MIN_BASIS=0.04
+export BASIS_EXIT_BASIS=0.015
+# 动态门槛统计抬升封顶（默认 10%，刚性负资费/手续费成本底线不受封顶影响）与 >=8% 事件型大基差快通
+export BASIS_MAX_ENTRY_FLOOR=0.10
+export BASIS_EVENT_BASIS=0.08
+export BASIS_PROFILE_BARS=144
+# 防插针基差扩大止损：默认正资费期间不因向上逼空插针割肉（PROTECT_POS_WIDEN=1），负资费扩大需持续 180 秒确认；STOP_MULT 设 0 可彻底关闭基差扩大止损
+export BASIS_STOP_MULT=3.0
+export BASIS_PROTECT_POS_WIDEN=1
+export BASIS_WIDEN_CONFIRM_MS=180000
+export BASIS_MIN_NOTIONAL=10
+export BASIS_MAX_NOTIONAL=30
+export BASIS_DAILY_LOSS_LIMIT=5
+export BASIS_MIN_TURNOVER=100000
+export BASIS_MAX_MM_RATE=0.70
+export BASIS_MIN_LIQ_BUFFER=0.20
+
+export PAPER_BALANCE=100
+export PAPER_SPOT_FEE=0.001
+export PAPER_LINEAR_FEE=0.0005
+
+# 启用 Telegram 需主动改为 1，填写自己的机器人令牌与接收聊天编号。
+export TELEGRAM_ENABLED=0
+export TELEGRAM_BOT_TOKEN=''
+export TELEGRAM_CHAT_ID=''
+
+# 旧用户请沿用原来的目录和状态文件基准，避免丢失仓位记录。
+# export BASIS_HOME="$HOME/.bybit-basis"
+# export STATE_FILE="/opt/bybit/state.json"
+# export LOG_FILE="/opt/bybit/bot.log"
+# export STOP_FILE="/opt/bybit/STOP"
+# export HALT_FILE="/opt/bybit/HALT"
+# export BYBIT_TESTNET_SECRET_FILE="$HOME/.bybit-keys/secret.testnet.json"
+# export BYBIT_SECRET_FILE="$HOME/.bybit-keys/secret.json"
